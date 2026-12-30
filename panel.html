@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>段落打磨</title>
+  <link rel="stylesheet" href="panel.css">
+  <script type="module" src="panel.js"></script>
+</head>
+<body>
+  <header class="panel-head">
+    <nav class="modes" aria-label="写作模式">
+      <button type="button" data-mode="proposal" aria-pressed="false">项目申请</button>
+      <button type="button" data-mode="paper" aria-pressed="true">论文写作</button>
+    </nav>
+    <div class="heading">
+      <img src="icons/48.png" alt="" width="38" height="38">
+      <div><h1>段落打磨</h1><a id="skill" target="_blank" rel="noreferrer">scientific-writing</a></div>
+      <button class="quiet" id="open-source" type="button" aria-expanded="true">编辑原文</button>
+    </div>
+    <nav class="views" aria-label="审阅视图">
+      <button type="button" data-view="review" aria-pressed="true">逐条对照</button>
+      <button type="button" data-view="draft" aria-pressed="false">当前稿</button>
+      <button type="button" data-view="figure" aria-pressed="false" hidden>插图</button>
+      <span id="review-count"></span>
+    </nav>
+  </header>
+
+  <main id="scroll">
+    <form id="source-form" class="box source">
+      <div class="row between">
+        <label for="source-text">原文</label>
+        <button type="button" class="text-button" id="read-selection">导入网页选中文字</button>
+      </div>
+      <textarea id="source-text" maxlength="60000" rows="6" placeholder="粘贴要打磨的文字，段落之间留一行空白。"></textarea>
+      <div class="row between source-actions">
+        <small>按空行分段</small>
+        <button type="submit" class="primary" id="split">开始按段审阅</button>
+      </div>
+    </form>
+
+    <section id="workspace" hidden>
+      <div class="paragraph-bar row between">
+        <div class="row paragraph-select">
+          <label for="paragraph-index">当前段落</label>
+          <select id="paragraph-index" aria-label="选择段落"></select>
+        </div>
+        <div class="row">
+          <button class="icon-button" type="button" id="previous" aria-label="上一段" title="上一段">‹</button>
+          <button class="icon-button" type="button" id="next" aria-label="下一段" title="下一段">›</button>
+        </div>
+      </div>
+      <details id="context-field" class="context box">
+        <summary>写作要求 <small>可选</small></summary>
+        <label class="visually-hidden" for="context">写作要求</label>
+        <textarea id="context" rows="3" maxlength="3000"></textarea>
+      </details>
+      <div id="review"></div>
+      <section id="draft-view" class="box" hidden>
+        <h2>当前段落</h2>
+        <p id="current-draft" class="prose"></p>
+        <button type="button" class="text-button" id="copy-document">复制全文</button>
+      </section>
+    </section>
+
+    <form id="figure-form" class="box figure" hidden>
+      <h2>项目申请插图</h2>
+      <label for="figure-type">图示类型</label>
+      <select id="figure-type">
+        <option value="route">技术路线图</option>
+        <option value="framework">项目框架图</option>
+        <option value="workflow">实施流程图</option>
+      </select>
+      <div class="row between">
+        <label for="figure-source">绘图材料</label>
+        <button type="button" class="text-button" id="use-paragraph">引用当前段落</button>
+      </div>
+      <textarea id="figure-source" rows="6" maxlength="8000" required placeholder="用几句话说明要画什么，或引用打磨后的当前段落。"></textarea>
+      <label for="figure-notes">图注与排版要求 <small>可选</small></label>
+      <textarea id="figure-notes" rows="3" maxlength="2000" placeholder="例如：横向三阶段，使用中文标签，强调第二阶段的验证环节。"></textarea>
+      <p class="hint">Gemini 会在当前网页对话里作图。可用模型取决于账号。</p>
+      <div class="row wrap figure-actions">
+        <button type="button" id="copy-figure" class="quiet">复制绘图指令</button>
+        <button type="submit" id="send-figure" class="primary">用 Gemini 绘图</button>
+      </div>
+    </form>
+  </main>
+
+  <footer>
+    <div id="status" role="status" aria-live="polite" hidden></div>
+    <details id="manual" hidden>
+      <summary>手动传送或导入回复</summary>
+      <button type="button" class="text-button" id="copy-prompt">复制本次润色指令</button>
+      <label class="visually-hidden" for="raw-reply">Gemini 回复 JSON</label>
+      <textarea id="raw-reply" rows="3" placeholder="把 Gemini 回复的 JSON 代码块粘贴到这里。"></textarea>
+      <div class="row between">
+        <button type="button" class="text-button" id="stop-tracking">放弃接收</button>
+        <button type="button" class="quiet" id="import-reply">导入改动</button>
+      </div>
+    </details>
+    <div class="footer-actions" id="review-actions" hidden>
+      <button type="button" id="copy-draft" class="quiet">复制当前段</button>
+      <button type="button" id="send-review" class="primary">发送到 Gemini</button>
+    </div>
+  </footer>
+
+  <template id="edit-card">
+    <article class="box edit-card">
+      <div class="row between card-title"><h2></h2><span class="pill"></span></div>
+      <div class="compare">
+        <div><h3>原文</h3><p class="prose before"></p></div>
+        <div><h3>Gemini 改稿</h3><p class="prose after"></p></div>
+      </div>
+      <div class="row wrap edit-actions">
+        <button type="button" class="text-button comment-toggle" aria-expanded="false">批注</button>
+        <button type="button" class="quiet keep">保留原文</button>
+        <button type="button" class="accent accept">采纳这处</button>
+        <button type="button" class="text-button undo" hidden>撤销决定</button>
+      </div>
+      <label class="comment" hidden>我的批注
+        <textarea rows="2" maxlength="2000" placeholder="指出这处要怎样调整。"></textarea>
+      </label>
+    </article>
+  </template>
+</body>
+</html>
