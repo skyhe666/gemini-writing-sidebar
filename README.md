@@ -1,5 +1,8 @@
 # 段落打磨 · Gemini 写作侧栏
 
+[![插件版本](https://img.shields.io/github/manifest-json/v/skyhe666/gemini-writing-sidebar?label=version)](manifest.json)
+[![Chrome 116+](https://img.shields.io/badge/Chrome-116%2B-137333?logo=googlechrome&logoColor=white)](#安装试用)
+
 段落打磨是一个 Chrome 扩展。打开 Gemini 网页时，可以在 Chrome 侧栏里逐段审阅润色建议，把原文与改稿放在一起看，并决定每一处要不要采纳。
 
 ![段落打磨侧栏展示论文段落对照、已采纳的修改和待重改的批注](docs/screenshot.png)
