@@ -48,26 +48,99 @@ export function documentText(draft) {
   return output + draft.source.slice(cursor);
 }
 
-function readEnvelope(text, id) {
-  const candidates = [
-    ...Array.from(text.matchAll(/\x60\x60\x60(?:json)?\s*([\s\S]*?)\x60\x60\x60/gi), (match) => match[1]),
-    text.trim().replace(/^json\s*(?=\{)/i, ""),
-  ];
-  for (const candidate of candidates) {
-    // Gemini can attach a code-language label or a copy button to the block.
-    const first = candidate.indexOf("{");
-    const last = candidate.lastIndexOf("}");
-    if (first < 0 || last < first) continue;
+function readTree(text) {
+  const tokens = text.match(/"(?:\\[\s\S]|[^"\\])*"|[\w$]+|[^\s]/g) ?? [];
+  let cursor = 0;
 
-    let value;
-    try {
-      value = JSON.parse(candidate.slice(first, last + 1));
-    } catch {
-      continue;
+  function expect(token) {
+    if (tokens[cursor++] !== token) throw new Error("Invalid tree");
+  }
+
+  function value(depth) {
+    if (depth > 4) throw new Error("Invalid tree depth");
+    const token = tokens[cursor++];
+    if (token?.startsWith('"')) return JSON.parse(token);
+
+    if (token === "{") {
+      const fields = Object.create(null);
+      while (tokens[cursor] !== "}") {
+        const label = tokens[cursor++];
+        const key = label?.startsWith('"') ? JSON.parse(label) : label;
+        if (!/^[a-zA-Z_$][\w$]*$/.test(key ?? "") || Object.hasOwn(fields, key)) {
+          throw new Error("Invalid tree key");
+        }
+        expect(":");
+        fields[key] = value(depth + 1);
+        if (tokens[cursor] === ",") cursor += 1;
+      }
+      expect("}");
+      return fields;
     }
-    if (value?.id === id && value.end === id) return value;
+
+    if (token === "[") {
+      const items = [];
+      while (tokens[cursor] !== "]") {
+        if (tokens[cursor + 1] === ":") {
+          expect(String(items.length));
+          expect(":");
+        }
+        items.push(value(depth + 1));
+        if (tokens[cursor] === ",") cursor += 1;
+      }
+      expect("]");
+      return items;
+    }
+
+    throw new Error("Invalid tree value");
+  }
+
+  const result = value(0);
+  return cursor === tokens.length ? result : null;
+}
+
+function readEnvelope(texts, id) {
+  for (const text of [texts].flat()) {
+    const candidates = [
+      ...Array.from(text.matchAll(/\x60\x60\x60[^\S\r\n]*[a-z]*[^\S\r\n]*\r?\n([\s\S]*?)\x60\x60\x60/gi), (match) => match[1]),
+      text,
+    ];
+    for (const candidate of candidates) {
+      if (!candidate.includes(id)) continue;
+      const first = candidate.indexOf("{");
+      const last = candidate.lastIndexOf("}");
+      if (first < 0 || last < first) continue;
+      const object = candidate.slice(first, last + 1);
+      let payload;
+      try {
+        payload = JSON.parse(object);
+      } catch {
+        // Gemini's Tree view omits quotes on keys and adds array row indices.
+        try {
+          payload = readTree(object);
+        } catch {
+          continue;
+        }
+      }
+      if (payload?.id === id && payload.end === id) return payload;
+    }
   }
   return null;
+}
+
+function locateEdit(original, edit) {
+  const exact = original.indexOf(edit.before);
+  if (exact !== -1) {
+    return original.indexOf(edit.before, exact + 1) === -1
+      ? { start: exact, before: edit.before, after: edit.after }
+      : null;
+  }
+
+  // A model can add a space beside punctuation that was absent in the source.
+  const before = edit.before.trim();
+  const start = original.indexOf(before);
+  return start !== -1 && original.indexOf(before, start + 1) === -1
+    ? { start, before, after: edit.after.trim() }
+    : null;
 }
 
 function validateFields(edit) {
@@ -92,7 +165,7 @@ export function readReview(text, request, paragraph) {
     const anchors = new Map(request.targets.map((target) => [target.id, target.before]));
     for (const edit of payload.edits) {
       validateFields(edit);
-      if (proposals.has(edit.id) || !anchors.has(edit.id) || anchors.get(edit.id) !== edit.before) {
+      if (proposals.has(edit.id) || !anchors.has(edit.id) || anchors.get(edit.id).trim() !== edit.before.trim()) {
         throw new Error("Gemini 改动了批注范围。之前的采纳与批注已保留。");
       }
       proposals.set(edit.id, edit);
@@ -105,10 +178,10 @@ export function readReview(text, request, paragraph) {
       edits: paragraph.edits.map((edit) => {
         const proposal = proposals.get(edit.id);
         if (!proposal || edit.decision === "accept") return edit;
-        return {
-          ...edit, after: proposal.after, reason: proposal.reason, comment: "",
-          decision: proposal.after === edit.before ? "keep" : "pending",
-        };
+        const after = proposal.before === edit.before ? proposal.after
+          : edit.before.slice(0, edit.before.length - edit.before.trimStart().length)
+            + proposal.after.trim() + edit.before.slice(edit.before.trimEnd().length);
+        return { ...edit, after, reason: proposal.reason, comment: "", decision: after === edit.before ? "keep" : "pending" };
       }),
     };
   }
@@ -118,13 +191,14 @@ export function readReview(text, request, paragraph) {
   for (const edit of payload.edits) {
     validateFields(edit);
     if (edit.before === edit.after) continue;
-    const start = paragraph.original.indexOf(edit.before);
-    if (start < 0 || paragraph.original.indexOf(edit.before, start + 1) !== -1) {
+    const anchor = locateEdit(paragraph.original, edit);
+    if (!anchor) {
       omitted += 1;
       continue;
     }
+    if (anchor.before === anchor.after) continue;
     edits.push({
-      id: crypto.randomUUID(), start, before: edit.before, after: edit.after,
+      id: crypto.randomUUID(), ...anchor,
       reason: edit.reason, decision: "pending", comment: "",
     });
   }

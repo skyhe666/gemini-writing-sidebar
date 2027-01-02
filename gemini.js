@@ -13,9 +13,11 @@
     "button[aria-label='Send message']", "button[aria-label='Send prompt']",
     "button[aria-label='发送消息']", "button[aria-label='发送提示']", "button[aria-label='发送']",
   ].join(",");
-  const RESPONSE = "model-response, [data-test-id='model-response'], message-content";
+  const RESPONSE = "model-response, [data-test-id='model-response'], [data-testid='model-response'], message-content";
+  const REPLY_BLOCK = "pre code, code, pre, code-block, json-viewer, [class*='json-tree'], .markdown";
   const SELECTION_LIMIT = 60000;
   const MAX_REPLY = 100000;
+  const openedCodeViews = new Set();
   let selection = "";
   let selectionPath = "";
 
@@ -81,17 +83,51 @@
     throw new Error("Gemini 的发送按钮暂不可用。可在网页里发送已填入的指令，或复制指令。");
   }
 
-  function findReply(id) {
+  function openReplyCode(response, id) {
+    for (const tree of response.querySelectorAll("[role='treegrid']")) {
+      const text = tree.textContent;
+      const first = text.indexOf(id);
+      if (!visible(tree) || first < 0 || text.indexOf(id, first + id.length) < 0) continue;
+
+      for (let container = tree.parentElement; container; container = container.parentElement) {
+        const buttons = [...container.querySelectorAll("button, [role='button']")].filter(visible);
+        const named = (pattern) => buttons.filter((button) => [
+          button.getAttribute("aria-label"), button.innerText?.trim(),
+        ].some((label) => pattern.test(label ?? "")));
+        const code = named(/^(Code|代码|程式碼)$/i);
+        if (code.length === 1 && named(/^Tree$/i).length === 1 && !code[0].disabled) {
+          openedCodeViews.add(id);
+          code[0].click();
+          return true;
+        }
+        if (container === response) break;
+      }
+    }
+    return false;
+  }
+
+  function findReplyTexts(id) {
+    const texts = new Set();
+    function collect(element) {
+      const shadow = element.shadowRoot;
+      for (const text of [element.textContent, element.innerText, shadow?.textContent]) {
+        if (text?.includes(id)) texts.add(text.slice(0, MAX_REPLY));
+      }
+    }
+
     const responses = [...document.querySelectorAll(RESPONSE)].reverse();
     for (const response of responses) {
-      for (const candidate of response.querySelectorAll("pre code, code, pre, .markdown")) {
-        const text = candidate.textContent ?? "";
-        if (text.includes(id)) return text.slice(0, MAX_REPLY);
+      if (texts.size >= 8) break;
+      // The interactive Tree grid can omit closing delimiters. Its Code view
+      // exposes the underlying JSON without copying through the clipboard.
+      if (!openedCodeViews.has(id) && openReplyCode(response, id)) return [];
+      for (const candidate of response.querySelectorAll(REPLY_BLOCK)) {
+        if (texts.size >= 8) break;
+        collect(candidate);
       }
-      const text = response.innerText ?? "";
-      if (text.includes(id)) return text.slice(0, MAX_REPLY);
+      collect(response);
     }
-    return "";
+    return [...texts];
   }
 
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
@@ -101,7 +137,7 @@
       const text = current || (selectionPath === location.pathname ? selection : "");
       respond({ text: text.slice(0, SELECTION_LIMIT + 1) });
     }
-    if (message.type === "polish:reply") respond({ text: findReply(message.id) });
+    if (message.type === "polish:reply") respond({ texts: findReplyTexts(message.id) });
     if (message.type === "polish:send") {
       sendPrompt(message.prompt).then(() => respond({ ok: true }), (error) => respond({ error: error.message }));
       return true;

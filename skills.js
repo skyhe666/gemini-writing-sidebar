@@ -47,7 +47,7 @@ export function buildPrompt(request) {
       : "提出至多 12 条能独立采纳的改动，优先句内或单句修改。每条 edits 包含 before、after、reason，按原文顺序排列。",
     "before 必须逐字取自 original 的一段连续文本，包括标点和空格。若片段出现多次，扩展到唯一匹配。各条修改不能重叠或互相依赖。删除用空字符串作为 after，插入用包含插入点附近原文的替换。reason 用简短中文解释具体收益。",
     "不需要修改时让 edits 为 []。notes 为简短的中文核对提示数组，无提示时为 []。批注重改若建议保留原文，令 after 等于 before，并说明理由。",
-    "只输出一份 JSON 代码块，不要在代码块外追加说明。下面是输出结构示例，请用实际内容替换空数组：",
+    "只输出一个 text 纯文本代码块，不要用 json 作为代码块语言。代码块第一行写 PARAGRAPH_REVIEW，第二行开始写 JSON。不要附加解释。下面是输出结构示例，请用实际内容替换空数组：",
     JSON.stringify({ id: request.id, edits: [], notes: [], end: request.id }),
     "输入材料（JSON）：",
     JSON.stringify(data),

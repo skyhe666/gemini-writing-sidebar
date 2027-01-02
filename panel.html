@@ -90,7 +90,10 @@
     <div id="status" role="status" aria-live="polite" hidden></div>
     <details id="manual" hidden>
       <summary>手动传送或导入回复</summary>
-      <button type="button" class="text-button" id="copy-prompt">复制本次润色指令</button>
+      <div class="row wrap">
+        <button type="button" class="text-button" id="read-page-reply">读取当前网页回复</button>
+        <button type="button" class="text-button" id="copy-prompt">复制本次润色指令</button>
+      </div>
       <label class="visually-hidden" for="raw-reply">Gemini 回复 JSON</label>
       <textarea id="raw-reply" rows="3" placeholder="把 Gemini 回复的 JSON 代码块粘贴到这里。"></textarea>
       <div class="row between">

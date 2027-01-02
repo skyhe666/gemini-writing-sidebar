@@ -162,7 +162,8 @@ function renderFooter() {
   send.disabled = working || Boolean(pending) || Boolean(reviewAction) || !paragraph;
   send.title = reviewAction;
   $("#copy-draft").disabled = !paragraph;
-  $("#copy-prompt").disabled = $("#import-reply").disabled = $("#stop-tracking").disabled = working;
+  $("#read-page-reply").disabled = $("#copy-prompt").disabled
+    = $("#import-reply").disabled = $("#stop-tracking").disabled = working;
   $("#send-figure").disabled = working || Object.values(drafts).some((item) => item.pending);
   renderStatus();
 }
@@ -254,6 +255,22 @@ async function sendToGemini(tabId, prompt) {
   if (!result?.ok) throw new Error(result?.error ?? "Gemini 网页没有确认提交，请检查对话输入框。");
 }
 
+async function pageReply(tabId, id) {
+  const result = await bridge(tabId, "reply", { id });
+  return result?.texts ?? (result?.text ? [result.text] : []);
+}
+
+function markForManualImport(key, message, level = "") {
+  const request = drafts[key].pending;
+  request.manual = true;
+  void save(key);
+  status(message, level, key);
+  if (key === mode) {
+    renderFooter();
+    $("#manual").open = true;
+  }
+}
+
 async function copy(text, success) {
   try {
     await navigator.clipboard.writeText(text);
@@ -294,28 +311,27 @@ async function pollReplies() {
       const pending = draft.pending;
       if (!pending?.tabId) continue;
       try {
-        const { text } = await bridge(pending.tabId, "reply", { id: pending.id });
-        if (draft.pending !== pending || !text || text === replies.get(key)) {
-          if (draft.pending === pending && Date.now() - pending.started > 120000 && !pending.manual) {
-            pending.manual = true;
-            status("仍在等待 Gemini。可在网页检查进度，或打开手动导入。", "", key);
-            void save(key);
-            if (key === mode) renderFooter();
+        const texts = await pageReply(pending.tabId, pending.id);
+        if (draft.pending !== pending) continue;
+        if (texts.length) {
+          const signature = JSON.stringify(texts);
+          if (signature !== replies.get(key)) {
+            replies.set(key, signature);
+            if (finishReview(key, texts)) continue;
           }
-          continue;
         }
-        replies.set(key, text);
-        finishReview(key, text);
+        if (pending.manual) continue;
+        const hasEnd = texts.some((text) => [...text.matchAll(/\bend"?\s*:\s*"/g)]
+          .some((match) => text.startsWith(pending.id, match.index + match[0].length)));
+        if (hasEnd) {
+          markForManualImport(key, "已找到本次回复，但还未读出改动。可在网页切到「代码」，再点「读取当前网页回复」。");
+        } else if (Date.now() - pending.started > 120000) {
+          markForManualImport(key, "仍在等待 Gemini。可检查网页进度，或手动导入回复。");
+        }
       } catch (error) {
         if (draft.pending !== pending || pending.manual) continue;
-        pending.manual = true;
-        status(error.message.includes("改动") || error.message.includes("批注") || error.message.includes("格式")
-          ? error.message : "暂时无法自动读取回复。请到 Gemini 网页检查，或复制回复手动导入。", "error", key);
-        void save(key);
-        if (key === mode) {
-          $("#manual").open = true;
-          renderFooter();
-        }
+        markForManualImport(key, error.message.includes("改动") || error.message.includes("批注") || error.message.includes("格式")
+          ? error.message : "暂时无法自动读取回复。请打开原 Gemini 对话，再点「读取当前网页回复」。", "error");
       }
     }
   } finally {
@@ -445,6 +461,27 @@ $("#copy-draft").addEventListener("click", () => void copy(draftText(activeParag
 $("#copy-document").addEventListener("click", () => void copy(documentText(activeDraft()), "已复制全文。"));
 $("#send-review").addEventListener("click", () => void startReview());
 $("#copy-prompt").addEventListener("click", () => void copy(buildPrompt(activeDraft().pending), "已复制。请粘贴到 Gemini，发送后导入回复。"));
+$("#read-page-reply").addEventListener("click", async () => {
+  const key = mode;
+  const request = drafts[key].pending;
+  if (!request || working) return;
+  working = true;
+  renderFooter();
+  try {
+    const tabId = await activeGeminiTab();
+    const texts = await pageReply(tabId, request.id);
+    if (drafts[key].pending !== request) return;
+    request.tabId = tabId;
+    if (!finishReview(key, texts)) {
+      markForManualImport(key, "未读到本次请求的完整回复。请打开原对话，或切到「代码」后复制回复导入。");
+    }
+  } catch (error) {
+    status(error.message, "error", key);
+  } finally {
+    working = false;
+    render();
+  }
+});
 $("#stop-tracking").addEventListener("click", () => {
   activeDraft().pending = null;
   replies.delete(mode);
