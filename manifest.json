@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "段落打磨 · Gemini 写作侧栏",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "按段对照 Gemini 的修改，逐条采纳，并用批注重改。",
   "minimum_chrome_version": "116",
   "permissions": ["sidePanel", "scripting", "storage"],

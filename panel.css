@@ -93,6 +93,10 @@ main { padding: 12px 14px 16px; overflow-y: auto; overflow-wrap: anywhere; }
 .between { justify-content: space-between; }
 .wrap { flex-wrap: wrap; }
 .paragraph-bar { margin-bottom: 9px; }
+.overview { color: var(--muted); font-size: 11px; margin: 0 0 8px; }
+.request-card { margin-bottom: 9px; background: #f0f7f3; }
+.request-card[data-phase="attention"] { background: var(--warm); }
+.request-card .hint { margin-top: 4px; font-size: 12px; }
 .paragraph-select { min-width: 0; }
 .paragraph-select label { white-space: nowrap; }
 .paragraph-select select { min-width: 0; max-width: 145px; }

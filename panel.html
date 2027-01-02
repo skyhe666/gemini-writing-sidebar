@@ -50,6 +50,24 @@
           <button class="icon-button" type="button" id="next" aria-label="下一段" title="下一段">›</button>
         </div>
       </div>
+      <p id="review-overview" class="overview" hidden></p>
+      <section id="request-card" class="box request-card" hidden aria-label="当前段处理进度">
+        <div class="row between">
+          <h2 id="request-title" role="status"></h2>
+          <button type="button" class="text-button" id="stop-tracking">暂停这段</button>
+        </div>
+        <p id="request-detail" class="hint"></p>
+        <details id="manual">
+          <summary>回复恢复选项</summary>
+          <div class="row wrap">
+            <button type="button" class="text-button" id="read-page-reply">从当前对话恢复</button>
+            <button type="button" class="text-button" id="copy-prompt">复制这段的指令</button>
+          </div>
+          <label class="visually-hidden" for="raw-reply">Gemini 回复</label>
+          <textarea id="raw-reply" rows="3" placeholder="也可以粘贴 Gemini 的完整回复。"></textarea>
+          <button type="button" class="quiet" id="import-reply">导入回复</button>
+        </details>
+      </section>
       <details id="context-field" class="context box">
         <summary>写作要求 <small>可选</small></summary>
         <label class="visually-hidden" for="context">写作要求</label>
@@ -88,19 +106,6 @@
 
   <footer>
     <div id="status" role="status" aria-live="polite" hidden></div>
-    <details id="manual" hidden>
-      <summary>手动传送或导入回复</summary>
-      <div class="row wrap">
-        <button type="button" class="text-button" id="read-page-reply">读取当前网页回复</button>
-        <button type="button" class="text-button" id="copy-prompt">复制本次润色指令</button>
-      </div>
-      <label class="visually-hidden" for="raw-reply">Gemini 回复 JSON</label>
-      <textarea id="raw-reply" rows="3" placeholder="把 Gemini 回复的 JSON 代码块粘贴到这里。"></textarea>
-      <div class="row between">
-        <button type="button" class="text-button" id="stop-tracking">放弃接收</button>
-        <button type="button" class="quiet" id="import-reply">导入改动</button>
-      </div>
-    </details>
     <div class="footer-actions" id="review-actions" hidden>
       <button type="button" id="copy-draft" class="quiet">复制当前段</button>
       <button type="button" id="send-review" class="primary">发送到 Gemini</button>

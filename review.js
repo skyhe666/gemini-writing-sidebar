@@ -2,7 +2,23 @@ export const MAX_SOURCE_LENGTH = 60000;
 export const MAX_PARAGRAPH_LENGTH = 8000;
 
 export function emptyDraft() {
-  return { source: "", context: "", paragraphs: [], index: 0, pending: null };
+  return { source: "", context: "", paragraphs: [], index: 0 };
+}
+
+export function restoreDraft(saved = emptyDraft()) {
+  const { pending, ...draft } = saved;
+  return {
+    ...draft,
+    paragraphs: draft.paragraphs.map((paragraph) => {
+      const request = paragraph.request ?? (pending?.paragraphId === paragraph.id ? pending : null);
+      if (!request) return paragraph;
+      if (request.phase === "sending" || !request.phase || (request.phase === "queued" && !request.tabId)) {
+        const phase = request.tabId ? "waiting" : "attention";
+        return { ...paragraph, request: { ...request, phase } };
+      }
+      return paragraph;
+    }),
+  };
 }
 
 export function splitDraft(draft, source) {
@@ -105,7 +121,7 @@ function readEnvelope(texts, id) {
       text,
     ];
     for (const candidate of candidates) {
-      if (!candidate.includes(id)) continue;
+      if (id && !candidate.includes(id)) continue;
       const first = candidate.indexOf("{");
       const last = candidate.lastIndexOf("}");
       if (first < 0 || last < first) continue;
@@ -121,10 +137,14 @@ function readEnvelope(texts, id) {
           continue;
         }
       }
-      if (payload?.id === id && payload.end === id) return payload;
+      if (typeof payload?.id === "string" && payload.end === payload.id && (!id || payload.id === id)) return payload;
     }
   }
   return null;
+}
+
+export function replyId(text) {
+  return readEnvelope(text)?.id;
 }
 
 function locateEdit(original, edit) {

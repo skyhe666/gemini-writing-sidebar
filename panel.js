@@ -1,9 +1,10 @@
 import { MODES, buildPrompt } from "./skills.js";
-import { MAX_PARAGRAPH_LENGTH, documentText, draftText, emptyDraft, readReview, splitDraft } from "./review.js";
+import { MAX_PARAGRAPH_LENGTH, documentText, draftText, readReview, replyId, restoreDraft, splitDraft } from "./review.js";
 
 const $ = (selector) => document.querySelector(selector);
 const STORAGE_PREFIX = "paragraph-polish:";
 const GEMINI_ORIGIN = "https://gemini.google.com";
+const REPLY_TIMEOUT = 90000;
 const replies = new Map();
 const messages = new Map();
 const openComments = new Set();
@@ -13,17 +14,30 @@ const stored = await chrome.storage.local.get([
   STORAGE_PREFIX + "mode", STORAGE_PREFIX + "proposal", STORAGE_PREFIX + "paper",
 ]);
 const drafts = Object.fromEntries(Object.keys(MODES).map((key) => [
-  key, stored[STORAGE_PREFIX + key] ?? emptyDraft(),
+  key, restoreDraft(stored[STORAGE_PREFIX + key]),
 ]));
 let mode = Object.hasOwn(MODES, stored[STORAGE_PREFIX + "mode"]) ? stored[STORAGE_PREFIX + "mode"] : "paper";
 let view = "review";
 let sourceOpen = !drafts[mode].paragraphs.length;
-let working = false;
-let polling = false;
-let reviewAction = null;
+let reading = false;
+let dispatching = false;
+let figureSending = false;
+let nextRecoveryPoll = 0;
+let lastTextInput = 0;
 
 const activeDraft = () => drafts[mode];
 const activeParagraph = () => activeDraft().paragraphs[activeDraft().index];
+const inProgress = (request) => ["queued", "sending", "waiting"].includes(request?.phase);
+
+function jobs() {
+  return Object.entries(drafts).flatMap(([key, draft]) => draft.paragraphs
+    .filter((paragraph) => paragraph.request)
+    .map((paragraph) => ({ key, paragraph, request: paragraph.request })));
+}
+
+function isCurrent({ key, paragraph, request }) {
+  return drafts[key].paragraphs.some((item) => item.id === paragraph.id && item.request === request);
+}
 
 function status(text, level = "", key = mode) {
   messages.set(key, { text, level });
@@ -31,8 +45,9 @@ function status(text, level = "", key = mode) {
 }
 
 function save(key = mode) {
-  return chrome.storage.local.set({ [STORAGE_PREFIX + key]: drafts[key] }).catch(() => {
+  return chrome.storage.local.set({ [STORAGE_PREFIX + key]: drafts[key] }).then(() => true, () => {
     status("Chrome 本地保存失败。请先复制当前稿，避免丢失。", "error", key);
+    return false;
   });
 }
 
@@ -64,7 +79,7 @@ function renderExcerpt(container, original, edit, replacement) {
   );
 }
 
-function renderChanges(paragraph, locked) {
+function renderChanges(paragraph) {
   const list = $("#review");
   list.replaceChildren();
   const original = element("section", "", "box original");
@@ -72,6 +87,7 @@ function renderChanges(paragraph, locked) {
   list.append(original);
 
   for (const edit of paragraph.edits ?? []) {
+    const locked = inProgress(paragraph.request) && paragraph.request.targets.some((target) => target.id === edit.id);
     const card = $("#edit-card").content.firstElementChild.cloneNode(true);
     card.dataset.decision = edit.decision;
     card.querySelector("h2").textContent = edit.reason || "修改措辞";
@@ -140,31 +156,80 @@ function commentTargets(paragraph) {
   return (paragraph?.edits ?? []).filter((edit) => edit.decision !== "accept" && edit.comment.trim());
 }
 
-function renderFooter() {
+const REQUEST_TITLES = {
+  queued: "排队中",
+  sending: "正在发送",
+  waiting: "等待 Gemini",
+  attention: "这段需要处理",
+  paused: "这段已暂停",
+};
+const REQUEST_DETAILS = {
+  queued: "Gemini 可用后会发送。你可以继续查看和编辑其他段落。",
+  sending: "正在把这段送到 Gemini。其他段落可以照常使用。",
+  waiting: "回复会自动回到这段。你可以先看下一段。",
+  attention: "可以重新发送这段，也可以接回已有回复。",
+  paused: "可以接回已有回复，或发起一次新请求。",
+};
+
+function hasDecisions(paragraph) {
+  return paragraph?.edits?.some((edit) => edit.decision !== "pending" || edit.comment.trim());
+}
+
+function renderProgress() {
   const draft = activeDraft();
+  const paragraphs = draft.paragraphs;
+  const overview = $("#review-overview");
+  const active = paragraphs.filter((paragraph) => inProgress(paragraph.request)).length;
+  const attention = paragraphs.filter((paragraph) => paragraph.request?.phase === "attention").length;
+  const ready = paragraphs.filter((paragraph) => paragraph.edits?.some((edit) => edit.decision === "pending")).length;
+  overview.textContent = [
+    ready && `${ready} 段待审阅`,
+    active && `${active} 段处理中`,
+    attention && `${attention} 段待恢复`,
+  ].filter(Boolean).join(" · ");
+  overview.hidden = !overview.textContent;
+  for (const [index, option] of [...$("#paragraph-index").options].entries()) {
+    const paragraph = paragraphs[index];
+    if (!paragraph) continue;
+    const label = REQUEST_TITLES[paragraph.request?.phase]
+      ?? (paragraph.edits?.some((edit) => edit.decision === "pending") ? "待审阅"
+        : paragraph.edits?.length ? "已审阅"
+          : paragraph.notes.length ? "有核对提示" : paragraph.edits ? "已审阅" : "");
+    option.textContent = `第 ${index + 1} / ${paragraphs.length} 段` + (label ? ` · ${label}` : "");
+  }
+}
+
+function renderFooter() {
   const paragraph = activeParagraph();
+  const request = paragraph?.request;
+  const requestCard = $("#request-card");
   const manual = $("#manual");
-  const pending = draft.pending;
-  if (pending?.id !== manual.dataset.request) {
-    manual.dataset.request = pending?.id ?? "";
-    manual.open = Boolean(pending?.manual);
+  if ((request?.id ?? "") !== manual.dataset.request) {
+    manual.dataset.request = request?.id ?? "";
+    manual.open = false;
     $("#raw-reply").value = "";
   }
-  manual.hidden = !pending || view === "figure";
+  requestCard.hidden = !request || view === "figure";
+  requestCard.dataset.phase = request?.phase ?? "";
+  manual.hidden = request?.phase === "queued" || request?.phase === "sending";
+  $("#request-title").textContent = REQUEST_TITLES[request?.phase] ?? "";
+  $("#request-detail").textContent = request?.detail || REQUEST_DETAILS[request?.phase] || "";
+  $("#stop-tracking").hidden = !inProgress(request);
+  $("#stop-tracking").textContent = request?.phase === "queued" ? "移出队列" : "暂停接收";
   $("#review-actions").hidden = !paragraph || view === "figure";
+
   const send = $("#send-review");
   const count = commentTargets(paragraph).length;
-  send.textContent = pending ? "等待 Gemini" : count ? `按批注重改（${count} 处）`
-    : paragraph?.edits === null ? "发送到 Gemini" : "重新审阅";
-  if (pending?.manual) send.textContent = "等待导入回复";
-  const hasDecisions = paragraph?.edits?.some((edit) => edit.decision !== "pending" || edit.comment.trim());
-  reviewAction = !count && hasDecisions ? "保留现有审阅记录。继续完善时，请为需重改的建议加批注。" : "";
-  send.disabled = working || Boolean(pending) || Boolean(reviewAction) || !paragraph;
-  send.title = reviewAction;
+  send.textContent = inProgress(request) ? REQUEST_TITLES[request.phase]
+    : count ? `按批注重改（${count} 处）`
+      : request ? "重新发送这段"
+        : paragraph?.edits === null ? "润色本段" : "重新审阅";
+  const canReview = count > 0 || !hasDecisions(paragraph);
+  send.disabled = !paragraph || inProgress(request) || !canReview;
+  send.title = canReview ? "" : "可以给需要继续修改的建议加批注。";
   $("#copy-draft").disabled = !paragraph;
-  $("#read-page-reply").disabled = $("#copy-prompt").disabled
-    = $("#import-reply").disabled = $("#stop-tracking").disabled = working;
-  $("#send-figure").disabled = working || Object.values(drafts).some((item) => item.pending);
+  $("#send-figure").disabled = figureSending;
+  renderProgress();
   renderStatus();
 }
 
@@ -173,7 +238,6 @@ function render() {
   const paragraph = activeParagraph();
   const edits = paragraph?.edits ?? [];
   const figure = view === "figure";
-  const locked = working || Boolean(draft.pending);
   for (const button of document.querySelectorAll("[data-mode]")) {
     button.setAttribute("aria-pressed", String(button.dataset.mode === mode));
   }
@@ -184,11 +248,9 @@ function render() {
   $("#figure-form").hidden = !figure;
   $("#use-paragraph").disabled = !paragraph;
   $("#open-source").hidden = figure || !paragraph;
-  $("#open-source").disabled = locked;
   $("#open-source").setAttribute("aria-expanded", String(sourceOpen));
   $("#open-source").textContent = sourceOpen ? "收起原文" : "编辑原文";
   $("#source-form").hidden = !sourceOpen || figure;
-  $("#source-text").disabled = $("#split").disabled = $("#read-selection").disabled = locked;
   $("#split").textContent = paragraph ? "更新段落" : "开始按段审阅";
   $("#skill").textContent = MODES[mode].skill;
   $("#skill").href = MODES[mode].source;
@@ -205,13 +267,11 @@ function render() {
       option.selected = draft.index === index;
       return option;
     }));
-    select.disabled = locked;
-    $("#previous").disabled = locked || draft.index === 0;
-    $("#next").disabled = locked || draft.index === draft.paragraphs.length - 1;
-    $("#context").disabled = locked;
+    $("#previous").disabled = draft.index === 0;
+    $("#next").disabled = draft.index === draft.paragraphs.length - 1;
     $("#context").placeholder = MODES[mode].context;
     $("#current-draft").textContent = draftText(paragraph);
-    if (view === "review") renderChanges(paragraph, locked);
+    if (view === "review") renderChanges(paragraph);
   }
   renderFooter();
 }
@@ -225,17 +285,18 @@ function loadInputs() {
 
 function changeParagraph(index) {
   activeDraft().index = index;
+  messages.delete(mode);
   void save();
   render();
   $("#scroll").scrollTop = 0;
 }
 
-async function activeGeminiTab() {
+async function currentGeminiTab() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab?.id || !tab.url?.startsWith(GEMINI_ORIGIN + "/")) {
     throw new Error("请在当前 Chrome 窗口打开 gemini.google.com 的对话。");
   }
-  return tab.id;
+  return tab;
 }
 
 async function bridge(tabId, type, data = {}) {
@@ -251,24 +312,39 @@ async function bridge(tabId, type, data = {}) {
 }
 
 async function sendToGemini(tabId, prompt) {
-  const result = await bridge(tabId, "send", { prompt });
+  const result = await withTimeout(bridge(tabId, "send", { prompt }), 12000);
   if (!result?.ok) throw new Error(result?.error ?? "Gemini 网页没有确认提交，请检查对话输入框。");
 }
 
 async function pageReply(tabId, id) {
-  const result = await bridge(tabId, "reply", { id });
+  const result = await withTimeout(bridge(tabId, "reply", { id }), 8000);
   return result?.texts ?? (result?.text ? [result.text] : []);
 }
 
-function markForManualImport(key, message, level = "") {
-  const request = drafts[key].pending;
-  request.manual = true;
-  void save(key);
-  status(message, level, key);
-  if (key === mode) {
-    renderFooter();
-    $("#manual").open = true;
+async function withTimeout(operation, milliseconds) {
+  let timer;
+  try {
+    return await Promise.race([operation, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("Gemini 网页暂时没有响应。")), milliseconds);
+    })]);
+  } finally {
+    clearTimeout(timer);
   }
+}
+
+function updateJob(entry, phase, detail = "") {
+  if (!isCurrent(entry)) return;
+  const wasInProgress = inProgress(entry.request);
+  Object.assign(entry.request, { phase, detail });
+  const saved = save(entry.key);
+  if (mode === entry.key) {
+    if (wasInProgress !== inProgress(entry.request) && entry.request.targets.length
+        && activeParagraph()?.id === entry.paragraph.id && view === "review") {
+      renderChanges(activeParagraph());
+    }
+    renderFooter();
+  }
+  return saved;
 }
 
 async function copy(text, success) {
@@ -280,97 +356,157 @@ async function copy(text, success) {
   }
 }
 
-function finishReview(key, text) {
-  const draft = drafts[key];
-  const request = draft.pending;
-  const paragraph = draft.paragraphs.find((item) => item.id === request?.paragraphId);
-  if (!paragraph) return false;
-  const result = readReview(text, request, paragraph);
+function finishReview(entry, texts) {
+  if (!isCurrent(entry)) return false;
+  const { key, request } = entry;
+  const paragraph = drafts[key].paragraphs.find((item) => item.id === entry.paragraph.id);
+  const result = readReview(texts, request, paragraph);
   if (!result) return false;
-  for (const target of request.targets) openComments.delete(target.id);
-  Object.assign(paragraph, result);
-  draft.pending = null;
-  replies.delete(key);
+  if (!request.targets.length && hasDecisions(paragraph)) {
+    throw new Error("等待期间这段已有新的审阅决定，现有改动已保留。");
+  }
+  // If a recovered reply is late, keep decisions and comments made after it was sent.
+  const previous = new Map((paragraph.edits ?? []).map((edit) => [edit.id, edit]));
+  for (const target of request.targets) {
+    const edit = previous.get(target.id);
+    if (edit && target.decision !== undefined && (edit.comment !== target.comment || edit.decision !== target.decision)) {
+      result.edits = result.edits.map((item) => item.id === edit.id ? edit : item);
+    } else {
+      openComments.delete(target.id);
+    }
+  }
+
+  Object.assign(paragraph, result, { lastReplyId: request.id });
+  delete paragraph.request;
+  replies.delete(request.id);
   void save(key);
-  status(request.targets.length
-    ? `已重改 ${request.targets.length} 处批注。`
-    : result.edits.length ? `已收到 ${result.edits.length} 条可审阅的改动。`
-      : "已收到审阅结果。", "", key);
   if (mode === key) {
-    if (view !== "figure") view = "review";
-    render();
+    if (activeParagraph()?.id === paragraph.id) {
+      status(request.targets.length ? "本段批注已重改。"
+        : result.edits.length ? `本段有 ${result.edits.length} 条改动可审阅。` : "本段审阅已完成。");
+      if (view === "review") renderChanges(paragraph);
+      if (view === "draft") $("#current-draft").textContent = draftText(paragraph);
+    }
+    renderFooter();
   }
   return true;
 }
 
-async function pollReplies() {
-  if (working || polling) return;
-  polling = true;
+async function receiveReply(entry) {
+  const { request } = entry;
   try {
-    for (const [key, draft] of Object.entries(drafts)) {
-      const pending = draft.pending;
-      if (!pending?.tabId) continue;
-      try {
-        const texts = await pageReply(pending.tabId, pending.id);
-        if (draft.pending !== pending) continue;
-        if (texts.length) {
-          const signature = JSON.stringify(texts);
-          if (signature !== replies.get(key)) {
-            replies.set(key, signature);
-            if (finishReview(key, texts)) continue;
-          }
-        }
-        if (pending.manual) continue;
-        const hasEnd = texts.some((text) => [...text.matchAll(/\bend"?\s*:\s*"/g)]
-          .some((match) => text.startsWith(pending.id, match.index + match[0].length)));
-        if (hasEnd) {
-          markForManualImport(key, "已找到本次回复，但还未读出改动。可在网页切到「代码」，再点「读取当前网页回复」。");
-        } else if (Date.now() - pending.started > 120000) {
-          markForManualImport(key, "仍在等待 Gemini。可检查网页进度，或手动导入回复。");
-        }
-      } catch (error) {
-        if (draft.pending !== pending || pending.manual) continue;
-        markForManualImport(key, error.message.includes("改动") || error.message.includes("批注") || error.message.includes("格式")
-          ? error.message : "暂时无法自动读取回复。请打开原 Gemini 对话，再点「读取当前网页回复」。", "error");
-      }
+    const texts = await pageReply(request.tabId, request.id);
+    if (!isCurrent(entry) || request.phase === "paused") return;
+    const signature = JSON.stringify(texts);
+    if (texts.length && signature !== replies.get(request.id)) {
+      replies.set(request.id, signature);
+      if (finishReview(entry, texts)) return;
     }
+    if (request.phase === "attention") return;
+    const hasEnd = texts.some((text) => [...text.matchAll(/\bend"?\s*:\s*"/g)]
+      .some((match) => text.startsWith(request.id, match.index + match[0].length)));
+    if (hasEnd) {
+      updateJob(entry, "attention", "找到了这段的回复，但还没读出改动。可重新发送，或打开回复恢复选项。");
+    } else if (Date.now() - request.started > REPLY_TIMEOUT) {
+      updateJob(entry, "attention", "这段暂未收到回复。可继续其他段落，也可以重新发送。");
+    }
+  } catch (error) {
+    if (!isCurrent(entry) || request.phase === "paused" || request.phase === "attention") return;
+    const knownIssue = /改动|批注|审阅|格式/.test(error.message);
+    updateJob(entry, "attention", knownIssue ? error.message
+      : "暂时读不到原 Gemini 对话。打开原对话后，可以从回复恢复选项接回。");
+  }
+}
+
+async function pollReplies() {
+  if (reading) return;
+  reading = true;
+  try {
+    const now = Date.now();
+    const pollRecovery = now >= nextRecoveryPoll;
+    if (pollRecovery) nextRecoveryPoll = now + 10000;
+    const entries = jobs().filter(({ request }) => request.tabId
+      && (request.phase === "waiting" || (pollRecovery && request.phase === "attention" && now - request.started < 600000)));
+    await Promise.allSettled(entries.map(receiveReply));
   } finally {
-    polling = false;
+    reading = false;
+  }
+}
+
+function conversationURL(url) {
+  return url?.split("#")[0];
+}
+
+async function dispatchQueued() {
+  if (dispatching || figureSending || Date.now() - lastTextInput < 1500) return;
+  const entries = jobs();
+  const busyTabs = new Set(entries.filter(({ request }) => request.phase === "waiting"
+    || request.phase === "sending").map(({ request }) => request.tabId));
+  const entry = entries.filter(({ request }) => request.phase === "queued" && request.tabId
+    && !busyTabs.has(request.tabId) && (request.nextAttempt ?? 0) <= Date.now())
+    .sort((a, b) => a.request.started - b.request.started)[0];
+  if (!entry) return;
+
+  dispatching = true;
+  const { request } = entry;
+  try {
+    const tab = await withTimeout(chrome.tabs.get(request.tabId), 5000);
+    if (!isCurrent(entry) || request.phase !== "queued") return;
+    if (conversationURL(tab.url) !== request.conversation) {
+      updateJob(entry, "attention", "原 Gemini 对话已切换。可在当前对话重新发送这段。");
+      return;
+    }
+    if (!await updateJob(entry, "sending")) throw new Error("这段的请求无法保存，请重试。");
+    if (!isCurrent(entry) || request.phase !== "sending") return;
+    const result = await withTimeout(bridge(request.tabId, "send", { prompt: buildPrompt(request) }), 12000);
+    if (!isCurrent(entry) || request.phase !== "sending") return;
+    if (result?.busy && Date.now() - request.started < 180000) {
+      request.nextAttempt = Date.now() + 3000;
+      updateJob(entry, "queued", "Gemini 还在处理上一条消息。空闲后会自动发送这段。");
+      return;
+    }
+    if (!result?.ok) throw new Error(result?.error || "Gemini 未确认发送。请检查网页输入框后重试。");
+    request.started = Date.now();
+    updateJob(entry, "waiting");
+  } catch (error) {
+    if (isCurrent(entry) && inProgress(request)) updateJob(entry, "attention", error.message);
+  } finally {
+    dispatching = false;
   }
 }
 
 async function startReview() {
-  const draft = activeDraft();
   const paragraph = activeParagraph();
   const key = mode;
-  if (!paragraph || draft.pending || working || reviewAction) return;
+  if (!paragraph || inProgress(paragraph.request)) return;
+  const targets = commentTargets(paragraph).map(({ id, before, after, comment, decision }) =>
+    ({ id, before, after, comment, decision }));
+  if (!targets.length && hasDecisions(paragraph)) return;
   if (paragraph.original.length > MAX_PARAGRAPH_LENGTH) {
     status("这段超过 8000 字符。请在原文中插入空行，拆成更短的段落。", "error");
     return;
   }
-  const targets = commentTargets(paragraph).map(({ id, before, after, comment }) => ({ id, before, after, comment }));
+
+  replies.delete(paragraph.request?.id);
   const request = {
     id: crypto.randomUUID(), mode: key, paragraphId: paragraph.id, targets,
-    original: paragraph.original, currentDraft: draftText(paragraph), context: draft.context,
-    started: Date.now(), tabId: null, manual: false,
+    original: paragraph.original, currentDraft: draftText(paragraph), context: activeDraft().context,
+    started: Date.now(), tabId: null, phase: "queued",
   };
-  working = true;
-  draft.pending = request;
-  render();
-
+  paragraph.request = request;
+  const entry = { key, paragraph, request };
+  status("");
+  updateJob(entry, "queued");
+  if (targets.length && view === "review") renderChanges(paragraph);
   try {
-    request.tabId = await activeGeminiTab();
-    await save(key);
-    await sendToGemini(request.tabId, buildPrompt(request));
-    status("指令已提交，正在等待 Gemini 回复。", "", key);
-  } catch (error) {
-    request.manual = true;
-    status(error.message, "error", key);
-    if (mode === key) $("#manual").open = true;
-  } finally {
-    working = false;
+    const tab = await currentGeminiTab();
+    if (!isCurrent(entry) || request.phase !== "queued") return;
+    request.tabId = tab.id;
+    request.conversation = conversationURL(tab.url);
     void save(key);
-    render();
+    void dispatchQueued();
+  } catch (error) {
+    if (request.phase === "queued") updateJob(entry, "attention", error.message);
   }
 }
 
@@ -409,6 +545,9 @@ for (const button of document.querySelectorAll("[data-mode]")) {
     $("#scroll").scrollTop = 0;
   });
 }
+document.addEventListener("input", (event) => {
+  if (event.target instanceof HTMLTextAreaElement) lastTextInput = Date.now();
+});
 for (const button of document.querySelectorAll("[data-view]")) {
   button.addEventListener("click", () => {
     view = button.dataset.view;
@@ -439,7 +578,7 @@ $("#source-form").addEventListener("submit", (event) => {
 $("#read-selection").addEventListener("click", async () => {
   const key = mode;
   try {
-    const { text } = await bridge(await activeGeminiTab(), "selection");
+    const { text } = await bridge((await currentGeminiTab()).id, "selection");
     if (!text) return status("请先在 Gemini 网页选中文字。", "error", key);
     if (text.length > 60000) return status("选中的文字超过 60000 字符，请缩小范围。", "error", key);
     inputBuffers.set(key, text);
@@ -460,44 +599,73 @@ $("#next").addEventListener("click", () => changeParagraph(activeDraft().index +
 $("#copy-draft").addEventListener("click", () => void copy(draftText(activeParagraph()), "已复制当前段。"));
 $("#copy-document").addEventListener("click", () => void copy(documentText(activeDraft()), "已复制全文。"));
 $("#send-review").addEventListener("click", () => void startReview());
-$("#copy-prompt").addEventListener("click", () => void copy(buildPrompt(activeDraft().pending), "已复制。请粘贴到 Gemini，发送后导入回复。"));
+function currentJob() {
+  const paragraph = activeParagraph();
+  return paragraph?.request ? { key: mode, paragraph, request: paragraph.request } : null;
+}
+
+$("#copy-prompt").addEventListener("click", () => {
+  const job = currentJob();
+  if (job) void copy(buildPrompt(job.request), "已复制这段的润色指令。");
+});
+
 $("#read-page-reply").addEventListener("click", async () => {
-  const key = mode;
-  const request = drafts[key].pending;
-  if (!request || working) return;
-  working = true;
-  renderFooter();
+  const entry = currentJob();
+  if (!entry) return;
+  $("#read-page-reply").disabled = true;
   try {
-    const tabId = await activeGeminiTab();
-    const texts = await pageReply(tabId, request.id);
-    if (drafts[key].pending !== request) return;
-    request.tabId = tabId;
-    if (!finishReview(key, texts)) {
-      markForManualImport(key, "未读到本次请求的完整回复。请打开原对话，或切到「代码」后复制回复导入。");
-    }
+    const tab = await currentGeminiTab();
+    let texts = await pageReply(tab.id, entry.request.id);
+    if (!isCurrent(entry)) return;
+    // The first read can switch Gemini's Tree view to Code.
+    if (!texts.length) texts = await pageReply(tab.id, entry.request.id);
+    if (finishReview(entry, texts)) return;
+    const phase = entry.request.phase === "paused" ? "paused" : "attention";
+    entry.request.tabId = tab.id;
+    updateJob(entry, phase, "当前对话还没有这段的完整回复。可以返回原对话，也可以重新发送这段。");
   } catch (error) {
-    status(error.message, "error", key);
+    if (mode === entry.key && activeParagraph()?.id === entry.paragraph.id) status(error.message, "error");
   } finally {
-    working = false;
-    render();
+    $("#read-page-reply").disabled = false;
   }
 });
+
 $("#stop-tracking").addEventListener("click", () => {
-  activeDraft().pending = null;
-  replies.delete(mode);
-  void save();
-  status("已放弃接收本次回复。");
-  render();
+  const entry = currentJob();
+  if (!entry) return;
+  updateJob(entry, "paused", entry.request.phase === "queued"
+    ? "已移出队列。这段可以随时重新发送。"
+    : "侧栏已暂停接收。已有回复仍可从原对话恢复。");
+  void dispatchQueued();
 });
+
 $("#import-reply").addEventListener("click", () => {
+  const current = currentJob();
+  if (!current) return;
   try {
-    if (!finishReview(mode, $("#raw-reply").value)) {
-      status("未找到本次请求的完整 JSON。请复制整段 Gemini 回复后重试。", "error");
+    const text = $("#raw-reply").value;
+    if (finishReview(current, text)) return;
+    const id = replyId(text);
+    if (!id) {
+      status("这份回复还不完整。可以继续其他段落，或复制完整回复后再导入。", "error");
+      return;
     }
+
+    const other = jobs().find(({ request }) => request.id === id
+      && request.phase !== "queued" && request.phase !== "sending");
+    if (other && finishReview(other, text)) {
+      const number = drafts[other.key].paragraphs.findIndex((item) => item.id === other.paragraph.id) + 1;
+      status(`这条回复已放回${MODES[other.key].label}的第 ${number} 段。你可以继续当前段。`);
+      return;
+    }
+    const number = activeDraft().paragraphs.findIndex((paragraph) => paragraph.lastReplyId === id) + 1;
+    status(number ? `这是第 ${number} 段已接收的回复。当前段仍可重新发送。`
+      : `这条回复不属于第 ${activeDraft().index + 1} 段的本次请求。可重新发送当前段。`);
   } catch (error) {
     status(error.message, "error");
   }
 });
+
 $("#use-paragraph").addEventListener("click", () => {
   const text = draftText(activeParagraph());
   if (text.length > MAX_PARAGRAPH_LENGTH) return status("本段太长，请在绘图材料里输入摘要。", "error");
@@ -510,23 +678,28 @@ $("#copy-figure").addEventListener("click", () => {
 });
 $("#figure-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  if (working || Object.values(drafts).some((draft) => draft.pending)) return;
+  if (figureSending) return;
+  if (dispatching) return status("Gemini 正在接收一段文字，发送完成后可继续绘图。");
   const prompt = figurePrompt();
   if (!prompt) return;
-  working = true;
+  figureSending = true;
   renderFooter();
   try {
-    await sendToGemini(await activeGeminiTab(), prompt);
+    await sendToGemini((await currentGeminiTab()).id, prompt);
     status("绘图指令已提交。请在当前 Gemini 对话查看生成结果。", "", "proposal");
   } catch (error) {
     status(error.message + " 可复制绘图指令，打开 Gemini 的「图片」入口后粘贴。", "error", "proposal");
   } finally {
-    working = false;
+    figureSending = false;
     renderFooter();
   }
 });
 
 loadInputs();
 render();
-void pollReplies();
-setInterval(() => void pollReplies(), 1250);
+function updateRequests() {
+  void pollReplies();
+  void dispatchQueued();
+}
+updateRequests();
+setInterval(updateRequests, 1250);

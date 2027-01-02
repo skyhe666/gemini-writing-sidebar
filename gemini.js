@@ -13,6 +13,11 @@
     "button[aria-label='Send message']", "button[aria-label='Send prompt']",
     "button[aria-label='发送消息']", "button[aria-label='发送提示']", "button[aria-label='发送']",
   ].join(",");
+  const STOP = [
+    "button.stop-button", "button[data-testid='stop-button']", "button[data-test-id='stop-button']",
+    "button[aria-label^='Stop response']", "button[aria-label^='Stop generating']",
+    "button[aria-label^='停止回答']", "button[aria-label^='停止生成']", "button[aria-label^='停止回复']",
+  ].join(",");
   const RESPONSE = "model-response, [data-test-id='model-response'], [data-testid='model-response'], message-content";
   const REPLY_BLOCK = "pre code, code, pre, code-block, json-viewer, [class*='json-tree'], .markdown";
   const SELECTION_LIMIT = 60000;
@@ -44,6 +49,9 @@
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
   async function sendPrompt(prompt) {
+    if ([...document.querySelectorAll(STOP)].some(visible)) {
+      return { busy: true, error: "Gemini 仍在处理上一条消息，稍后可重试。" };
+    }
     const editor = EDITORS.map((selector) => [...document.querySelectorAll(selector)].find(visible)).find(Boolean);
     if (!editor) throw new Error("找不到 Gemini 输入框。打开一个可输入的 Gemini 对话后重试。");
     const oldText = normalized(editorText(editor));
@@ -75,7 +83,7 @@
         // Gemini can ignore a click while its composer is still updating or an account dialog is open.
         for (let check = 0; check < 20; check += 1) {
           await wait(100);
-          if (!editor.isConnected || !normalized(editorText(editor))) return;
+          if (!editor.isConnected || !normalized(editorText(editor))) return { ok: true };
         }
         throw new Error("指令已填入 Gemini，网页尚未确认发送。请检查登录状态，或点击网页里的发送按钮。");
       }
@@ -139,7 +147,7 @@
     }
     if (message.type === "polish:reply") respond({ texts: findReplyTexts(message.id) });
     if (message.type === "polish:send") {
-      sendPrompt(message.prompt).then(() => respond({ ok: true }), (error) => respond({ error: error.message }));
+      sendPrompt(message.prompt).then(respond, (error) => respond({ error: error.message }));
       return true;
     }
   });

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { draftText, readReview } from "../review.js";
+import { draftText, readReview, restoreDraft, splitDraft } from "../review.js";
 
 const request = { id: "11111111-1111-4111-8111-111111111111", targets: [] };
 const paragraph = { original: "团队将开展试验，记录结果。", edits: null, notes: [] };
@@ -77,4 +77,31 @@ test("preserves accepted edits during a targeted revision", () => {
   assert.deepEqual(result.edits[0], accepted);
   assert.equal(result.edits[1].after, "复核结果");
   assert.equal(result.edits[1].comment, "");
+});
+
+test("recovers a previous extension request on its own paragraph after upgrading", () => {
+  const first = { id: "first", original: "第一段。", edits: [], start: 0 };
+  const second = { id: "second", original: "第二段。", edits: null, start: 6 };
+  const draft = restoreDraft({
+    source: "第一段。\n\n第二段。", context: "", index: 0, paragraphs: [first, second],
+    pending: { id: "old-request", paragraphId: "second", tabId: 42 },
+  });
+  assert.equal(draft.paragraphs[0].request, undefined);
+  assert.equal(draft.paragraphs[1].request.phase, "waiting");
+  assert.equal(draft.paragraphs[1].request.id, "old-request");
+
+  const moved = splitDraft(draft, "新增。\n\n第一段。\n\n第二段。");
+  assert.equal(moved.paragraphs[2].request.id, "old-request");
+  const revised = splitDraft(draft, "第一段。\n\n第二段已修改。");
+  assert.equal(revised.paragraphs[1].request, undefined);
+});
+
+test("never automatically re-sends an in-flight request when the panel reopens", () => {
+  const draft = restoreDraft({ paragraphs: [
+    { request: { id: "sending", phase: "sending", tabId: 12 } },
+    { request: { id: "queued", phase: "queued", tabId: 12 } },
+    { request: { id: "unbound", phase: "queued", tabId: null } },
+  ] });
+  assert.deepEqual(draft.paragraphs.map((paragraph) => paragraph.request.phase),
+    ["waiting", "queued", "attention"]);
 });
